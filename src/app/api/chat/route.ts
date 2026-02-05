@@ -6,6 +6,7 @@ export async function POST(req: Request) {
   const { message, sessionId } = await req.json();
 
   const args = [
+    "--dangerously-skip-permissions",
     "-p",
     message,
     "--output-format",
@@ -17,8 +18,23 @@ export async function POST(req: Request) {
     args.push("--resume", sessionId);
   }
 
+  // Build a clean environment without Claude-specific vars
+  // that would cause the child to try connecting to a parent session
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (
+      value !== undefined &&
+      !key.startsWith("CLAUDE") &&
+      key !== "NODE_CHANNEL_FD"
+    ) {
+      env[key] = value;
+    }
+  }
+  env.FORCE_COLOR = "0";
+
   const proc = spawn("claude", args, {
-    env: { ...process.env, FORCE_COLOR: "0" },
+    env: env as NodeJS.ProcessEnv,
+    stdio: ["ignore", "pipe", "pipe"],
   });
 
   const encoder = new TextEncoder();
@@ -26,6 +42,7 @@ export async function POST(req: Request) {
   const stream = new ReadableStream({
     start(controller) {
       let buffer = "";
+      let sentSessionId = false;
 
       proc.stdout.on("data", (chunk: Buffer) => {
         buffer += chunk.toString();
@@ -36,14 +53,17 @@ export async function POST(req: Request) {
           if (!line.trim()) continue;
           try {
             const event = JSON.parse(line);
-            // Extract session_id from any event that carries it
-            if (event.session_id) {
+
+            // Send session_id once from the init event
+            if (event.session_id && !sentSessionId) {
+              sentSessionId = true;
               controller.enqueue(
                 encoder.encode(
                   `data: ${JSON.stringify({ sessionId: event.session_id })}\n\n`
                 )
               );
             }
+
             // Streaming text deltas (wrapped in stream_event)
             if (event.type === "stream_event") {
               const inner = event.event;
@@ -58,6 +78,7 @@ export async function POST(req: Request) {
                 );
               }
             }
+
             // Result event (final)
             if (event.type === "result") {
               controller.enqueue(
@@ -79,7 +100,6 @@ export async function POST(req: Request) {
 
       proc.stderr.on("data", (chunk: Buffer) => {
         const text = chunk.toString();
-        // Forward meaningful stderr as status
         if (text.trim()) {
           controller.enqueue(
             encoder.encode(
@@ -93,7 +113,9 @@ export async function POST(req: Request) {
         if (code !== 0) {
           controller.enqueue(
             encoder.encode(
-              `data: ${JSON.stringify({ error: `claude exited with code ${code}` })}\n\n`
+              `data: ${JSON.stringify({
+                error: `claude exited with code ${code}`,
+              })}\n\n`
             )
           );
         }

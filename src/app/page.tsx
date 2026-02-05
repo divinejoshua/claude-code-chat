@@ -79,7 +79,7 @@ export default function Home() {
               const data = JSON.parse(line.slice(6));
               if (data.error) throw new Error(data.error);
               if (data.sessionId) setSessionId(data.sessionId);
-              if (data.done && data.cost) setCost(data.cost);
+              if (data.done && data.cost) setCost((prev) => prev + data.cost);
               if (data.text) {
                 assistantContent += data.text;
                 setMessages((prev) => {
